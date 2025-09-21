@@ -17,6 +17,8 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 #include <tf2_eigen/tf2_eigen.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <geometry_msgs/TransformStamped.h>
 
 // Eigen
 #include <Eigen/Dense>
@@ -31,6 +33,7 @@
 #include <pcl/point_types.h>
 #include <pcl/filters/passthrough.h>
 #include <pcl/visualization/cloud_viewer.h>
+
 
 // OMP
 #include <omp.h>
@@ -131,6 +134,8 @@ private:
   ros::Publisher dynamic_pub_;
   ros::Publisher static_pub_;
   ros::Publisher grid_pub_;
+  ros::Publisher map_odom_pub_; 
+  tf2_ros::TransformBroadcaster tf_broadcaster_; // 添加 TF 广播器
   typedef message_filters::sync_policies::ApproximateTime<sensor_msgs::PointCloud2, nav_msgs::Odometry> sync_subs;
   message_filters::Subscriber<sensor_msgs::PointCloud2> obstacles_cloud_sub_;
   message_filters::Subscriber<nav_msgs::Odometry> odom_sub_;

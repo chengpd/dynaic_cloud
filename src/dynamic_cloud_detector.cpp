@@ -3,8 +3,16 @@
 #include <algorithm>
 #include <string>
 #include <vector>
-
+#include <pcl/point_types.h>
+#include <pcl/filters/voxel_grid.h>   // 用于体素网格滤波
+#include <pcl/filters/passthrough.h>  // 用于直通滤波
+#include <pcl/filters/conditional_removal.h> // 需要包含此头文件
+#include <pcl/common/transforms.h>     // 用于坐标变换
+#include <Eigen/Dense>                // 用于构建变换矩阵
+#include <Eigen/Geometry>
 #include "dynamic_cloud_detector/dynamic_cloud_detector.h"
+#include <tf2_ros/transform_broadcaster.h>
+#include <geometry_msgs/TransformStamped.h>
 
 DynamicCloudDetector::DynamicCloudDetector(void)
   : local_nh_("~")
@@ -12,6 +20,7 @@ DynamicCloudDetector::DynamicCloudDetector(void)
   , obstacles_cloud_sub_(nh_, "/velodyne_obstacles", 10)
   , odom_sub_(nh_, "/odom/complement", 10)
   , sync_(sync_subs(10), obstacles_cloud_sub_, odom_sub_)
+  , tf_broadcaster_()
 {
   local_nh_.param("resolution", resolution_, {0.2});
   local_nh_.param("width", width_, {40.0});
@@ -27,7 +36,8 @@ DynamicCloudDetector::DynamicCloudDetector(void)
 
   dynamic_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("/cloud/dynamic", 1);
   static_pub_ = nh_.advertise<sensor_msgs::PointCloud2>("/cloud/static", 1);
-  grid_pub_ = local_nh_.advertise<nav_msgs::OccupancyGrid>("occupancy_grid", 1);
+  grid_pub_ = local_nh_.advertise<nav_msgs::OccupancyGrid>("/occupancy_grid", 1);
+  map_odom_pub_ = local_nh_.advertise<nav_msgs::Odometry>("/map_odom", 1);
 
   sync_.registerCallback(boost::bind(&DynamicCloudDetector::callback, this, _1, _2));
 
@@ -53,13 +63,98 @@ void DynamicCloudDetector::callback(
       msg_odom->pose.pose.position.y);
   static double last_yaw = tf2::getYaw(msg_odom->pose.pose.orientation);
 
-  std::cout << "--- callback ---" << std::endl;
+  nav_msgs::Odometry map_odom = *msg_odom;
+
+  // 发布 odom 到 base_link 的动态 TF 变换
+  geometry_msgs::TransformStamped odom_trans;
+
+  // 设置时间戳和坐标系
+  odom_trans.header.stamp = msg_odom->header.stamp; // 使用里程计消息的时间戳
+  odom_trans.header.frame_id = "body";              // 父坐标系通常是 "odom"
+  odom_trans.child_frame_id = "local_map";         // 子坐标系通常是 "base_link"，请根据你的实际坐标系树修改
+
+  // 从里程计消息中提取位置和姿态来设置变换
+  odom_trans.transform.translation.x = 0;
+  odom_trans.transform.translation.y = 0;
+  odom_trans.transform.translation.z = 0;
+   // 使用Eigen进行四元数求逆
+  Eigen::Quaternionf quat(
+    msg_odom->pose.pose.orientation.w,
+    msg_odom->pose.pose.orientation.x,
+    msg_odom->pose.pose.orientation.y,
+    msg_odom->pose.pose.orientation.z
+  );
+  
+  // 对四元数取逆
+  quat = quat.inverse();
+  
+  // 将结果赋值回变换消息
+  odom_trans.transform.rotation.w = quat.w();
+  odom_trans.transform.rotation.x = quat.x();
+  odom_trans.transform.rotation.y = quat.y();
+  odom_trans.transform.rotation.z = quat.z();
+
+
+  std::cout << "------------------------------------ callback ------------------------------------" << std::endl;
   CloudXYZINPtr cloud_ptr(new CloudXYZIN);
   pcl::fromROSMsg(*msg_obstacles_cloud, *cloud_ptr);
-
   std::cout << "received cloud size: " << cloud_ptr->points.size() << std::endl;
 
+
+  // 1. 降采样：使用体素网格滤波减少数据量，提高处理效率
+  pcl::VoxelGrid<PointXYZIN> voxel_filter;
+  CloudXYZINPtr cloud_downsampled(new CloudXYZIN);
+  voxel_filter.setInputCloud(cloud_ptr);
+  voxel_filter.setLeafSize(0.2f, 0.2f, 0.2f); // 设置体素大小
+  voxel_filter.filter(*cloud_downsampled);
+  std::cout << "After downsampling: " << cloud_downsampled->points.size() << " points" << std::endl;
+
+  // 2. 坐标变换：将点云变换到目标坐标系（例如，从传感器坐标系变换到机器人基坐标系）
+  // 假设需要先进行一个变换：绕Y轴旋转-15度，并平移(0.0, 0.0, 0.0)
+  Eigen::Affine3f transform = Eigen::Affine3f::Identity();
+  transform.translation() << 0.0, 0.0, 0.0;    // 设置平移向量 (x, y, z)
+  transform.rotate(Eigen::AngleAxisf(0.0, Eigen::Vector3f::UnitY())); // 绕Y轴旋转-0.26弧度
+  // 应用变换
+  CloudXYZINPtr cloud_transformed(new CloudXYZIN);
+  pcl::transformPointCloud(*cloud_downsampled, *cloud_transformed, transform);
+  // std::cout << "After transformation: " << cloud_transformed->points.size() << " points" << std::endl;
+
+  // 3. 直通滤波：使用条件滤波器，同时过滤XYZ三个方向的范围
+  pcl::ConditionOr<PointXYZIN>::Ptr range_cond (new pcl::ConditionOr<PointXYZIN> ()); // 注意这里改用 ConditionOr
+
+  // 定义立方体的边界 [x_min, x_max, y_min, y_max, z_min, z_max]
+  const float x_min = -7.0, x_max = 0.0;
+  const float y_min = -1.0, y_max = 1.0;
+  const float z_min = -0.3,  z_max = 1.5;
+
+  // 添加条件：点只要满足以下任意一个“超出范围”的条件，就会被保留
+  // 1. X坐标小于下界
+  range_cond->addComparison (pcl::FieldComparison<PointXYZIN>::ConstPtr (new pcl::FieldComparison<PointXYZIN> ("x", pcl::ComparisonOps::LT, x_min)));
+  // 2. X坐标大于上界
+  range_cond->addComparison (pcl::FieldComparison<PointXYZIN>::ConstPtr (new pcl::FieldComparison<PointXYZIN> ("x", pcl::ComparisonOps::GT, x_max)));
+  // 3. Y坐标小于下界
+  range_cond->addComparison (pcl::FieldComparison<PointXYZIN>::ConstPtr (new pcl::FieldComparison<PointXYZIN> ("y", pcl::ComparisonOps::LT, y_min)));
+  // 4. Y坐标大于上界
+  range_cond->addComparison (pcl::FieldComparison<PointXYZIN>::ConstPtr (new pcl::FieldComparison<PointXYZIN> ("y", pcl::ComparisonOps::GT, y_max)));
+  // 5. Z坐标小于下界
+  range_cond->addComparison (pcl::FieldComparison<PointXYZIN>::ConstPtr (new pcl::FieldComparison<PointXYZIN> ("z", pcl::ComparisonOps::LT, z_min)));
+  // 6. Z坐标大于上界
+  range_cond->addComparison (pcl::FieldComparison<PointXYZIN>::ConstPtr (new pcl::FieldComparison<PointXYZIN> ("z", pcl::ComparisonOps::GT, z_max)));
+
+  // 创建并设置滤波器
+  pcl::ConditionalRemoval<PointXYZIN> condrem;
+  condrem.setCondition (range_cond);
+  condrem.setInputCloud (cloud_transformed);
+  condrem.setKeepOrganized (false); // 如果不需要保持点云结构，false会更高效
+
+  // 应用滤波器，输出的是立方体区域外的点
+  CloudXYZINPtr cloud_filtered (new CloudXYZIN);
+  condrem.filter (*cloud_filtered);
+  cloud_ptr = cloud_filtered;
+  std::cout << "After multi-pass filtering: " << cloud_ptr->points.size() << " points" << std::endl;
+
   // transform pointcloud to base frame
+
   const std::string sensor_frame_id = remove_first_slash(msg_obstacles_cloud->header.frame_id);
   const std::string base_frame_id = remove_first_slash(msg_odom->child_frame_id);
   try
@@ -90,7 +185,7 @@ void DynamicCloudDetector::callback(
 
   input_cloud_to_occupancy_grid_map(cloud_ptr);
 
-  publish_occupancy_grid_map(msg_odom->header.stamp, base_frame_id);
+  publish_occupancy_grid_map(msg_odom->header.stamp, "local_map");
 
   CloudXYZINPtr dynamic_cloud_ptr(new CloudXYZIN);
   dynamic_cloud_ptr->header = cloud_ptr->header;
@@ -100,6 +195,9 @@ void DynamicCloudDetector::callback(
 
   dynamic_pub_.publish(dynamic_cloud_ptr);
   static_pub_.publish(static_cloud_ptr);
+  map_odom_pub_.publish(map_odom);
+  // 发送变换
+  tf_broadcaster_.sendTransform(odom_trans);
 
   last_odom_position = odom_position;
   last_yaw = yaw;

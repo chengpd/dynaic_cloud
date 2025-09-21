@@ -18,6 +18,7 @@ find_package(catkin REQUIRED COMPONENTS
   message_filters
   tf2
   tf2_ros
+  geometry_msgs  # 通常也需要
   tf2_eigen
   tf2_geometry_msgs
 )
@@ -181,7 +182,8 @@ target_link_libraries(dynamic_cloud_detector
   ${PCL_LIBRARIES}
   libdynamic_cloud_detector
 )
-
+add_executable(map_save src/map_save_node.cpp) # 假设你的源文件叫这个
+target_link_libraries(map_save ${catkin_LIBRARIES} ${PCL_LIBRARIES})
 #############
 ## Install ##
 #############

@@ -61,8 +61,10 @@
   <depend>pcl_ros</depend>
   <depend>message_filters</depend>
   <depend>libeigen3-dev</depend>
+  <depend>geometry_msgs</depend>
   <test_depend>rostest</test_depend>
   <test_depend>roslint</test_depend>
+
 
 
   <!-- The export tag contains other, unspecified, tags -->
